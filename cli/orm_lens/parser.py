@@ -1972,6 +1972,85 @@ def _attach_inherited_index_options(
                     model.inherited_index_options.setdefault(option, ancestor.meta[option])
 
 
+def _is_test_module(model: ParsedModel, resolver: _WorkspaceResolver | None) -> bool:
+    """Identify test-only model fixtures without excluding legitimate test apps.
+
+    Some projects deliberately define reusable Django models in a test package
+    (for example Saleor’s tests/models.py). Exclude conventional test modules
+    by filename, and exclude model-like fixtures in test packages only when
+    their class name explicitly marks them as test scaffolding.
+    """
+    path = Path(model.file_path)
+    file_name = path.name.lower()
+    if (
+        file_name == "tests.py"
+        or file_name.startswith("test_")
+        or file_name.endswith("_test.py")
+    ):
+        return True
+
+    parts = [part.lower() for part in path.parts[:-1]]
+    in_test_package = any(part in {"tests", "testing"} for part in parts)
+    name = model.name.lower()
+    return in_test_package and (
+        name.startswith("test")
+        or "testmodel" in name
+        or name.endswith("fixture")
+    )
+def _has_unresolved_external_abstract_ancestry(
+    model: ParsedModel,
+    resolver: _WorkspaceResolver,
+    seen: frozenset[tuple[str, str]] = frozenset(),
+    abstract_ancestor: bool = False,
+) -> bool:
+    """Recognize models whose abstract base chain ends outside the workspace."""
+    path = Path(model.file_path)
+    key = (str(resolver._resolved(path)), model.name)
+    if key in seen:
+        return False
+    seen = seen | {key}
+    abstract_ancestor = (
+        abstract_ancestor or _is_abstract(model)
+    )
+    for base in model.base_classes:
+        if base == "object":
+            continue
+        known, parent = resolver.lookup(path, base)
+        if parent is not None:
+            if _has_unresolved_external_abstract_ancestry(
+                parent, resolver, seen, abstract_ancestor
+            ):
+                return True
+            continue
+        # These are known abstract Django model roots supplied by external
+        # packages. They cannot be resolved from the scanned workspace, but a
+        # local abstract class inheriting from one is still a valid model base.
+        # Keep this list explicit: broad "unknown external base" inference
+        # incorrectly promotes non-model mixins such as Wagtail's
+        # ClusterableModel.
+        external_base = base.split(".")[-1]
+        external_abstract_roots = {
+            "TimeStampedEditableModel",  # openwisp-utils
+            "UUIDModel",  # openwisp-utils
+            "TagBase",  # django-taggit
+            "GenericUUIDTaggedItemBase",  # django-taggit
+            "TaggedItemBase",  # django-taggit
+        }
+        # A local abstract class can wrap an external abstract base that is
+        # unavailable to the static scanner. Names ending in "Base" are a
+        # useful conservative signal (unlike arbitrary unresolved mixins).
+        # Keep the explicit model roots above for external classes whose names
+        # do not carry that suffix.
+        if abstract_ancestor and (
+            external_base in external_abstract_roots
+            or external_base.endswith("Base")
+        ):
+            return True
+        if known:
+            continue
+    return False
+
+
 def _resolve_and_filter(
     all_defs: list[ParsedModel],
     resolver: _WorkspaceResolver | None = None,
@@ -2018,9 +2097,28 @@ def _resolve_and_filter(
                 and (target_def is None or target_def.name in known_def_names)
             )
 
-    is_model_name = {
-        m.name
-        for m in all_defs
+    # Exclude conventional test modules before resolving inheritance. A
+    # fixture with the same name as a production model must not seed or
+    # inherit model identity.
+    candidates = [m for m in all_defs if not _is_test_module(m, resolver)]
+
+    # Sample apps under tests/ are real Django apps in their own right. Keep
+    # their concrete models separate from production models, even when class
+    # names match (e.g. OpenWISP's tests/openwisp2/sample_config).
+    def model_identity(model: ParsedModel) -> tuple[str, str, int]:
+        # The resolver parses imported modules independently from the main
+        # workspace collection. The same source class can therefore be
+        # represented by two ParsedModel objects; object id would lose valid
+        # descendants (notably proxy models). File + class keeps identity
+        # per definition without conflating same-named classes elsewhere.
+        path = Path(model.file_path)
+        if resolver is not None:
+            path = resolver._resolved(path)
+        return str(path), model.name, model.line_number
+
+    is_model_ids = {
+        model_identity(m)
+        for m in candidates
         if _looks_like_model(
             m.base_classes,
             functools.partial(is_workspace_defined, m),
@@ -2028,33 +2126,99 @@ def _resolve_and_filter(
             if resolver is not None
             else None,
         )
+        or (
+            resolver is not None
+            and (
+                Path(m.file_path).name in MODEL_SOURCE_FILES
+                or Path(m.file_path).parent.name == "models"
+            )
+            and _has_unresolved_external_abstract_ancestry(m, resolver)
+        )
     }
-    resolved_bases = {
-        id(m): [_resolved_base_name(m, b, resolver) for b in m.base_classes]
-        for m in all_defs
-    }
+
+    # Django registers classes from modules explicitly star-imported by
+    # models.py. Keep those classes when a base is an unresolved get_model()
+    # binding but the importing models.py defines a same-named local model.
+    # This preserves #341's Oscar proxies without using workspace-wide name
+    # matching, which can confuse unrelated same-named classes (#379).
+    if resolver is not None:
+        imported_by_models: dict[Path, _ModuleEntry] = {}
+        for source in candidates:
+            source_path = resolver._resolved(Path(source.file_path))
+            if source_path.name != "models.py" or source_path in imported_by_models:
+                continue
+            entry = resolver.load(source_path)
+            if entry is not None:
+                imported_by_models[source_path] = entry
+
+        for source_path, entry in imported_by_models.items():
+            try:
+                content = source_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for _, module in _star_imports(str(source_path), content):
+                for imported_path in _module_files(module, str(source_path), resolver.root):
+                    imported_path = resolver._resolved(imported_path)
+                    # This fallback is specifically for django-oscar's
+                    # get_model()-based proxy modules. Applying it to every
+                    # star import can invent unrelated models (e.g. Wagtail.Workflow).
+                    try:
+                        imported_content = imported_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if "oscar.core.loading" not in imported_content:
+                        continue
+                    for imported in candidates:
+                        if resolver._resolved(Path(imported.file_path)) != imported_path:
+                            continue
+                        for base in imported.base_classes:
+                            known, parent = resolver.lookup(Path(imported.file_path), base)
+                            if (
+                                parent is None
+                                and not known
+                                and base.split(".")[-1] in entry.defs
+                            ):
+                                is_model_ids.add(model_identity(imported))
+                    if imported_path.is_file():
+                        break
+
+    by_name: dict[str, list[ParsedModel]] = {}
+    for definition in candidates:
+        by_name.setdefault(definition.name, []).append(definition)
+
+    def resolved_parents(model: ParsedModel) -> list[ParsedModel]:
+        parents = []
+        for base in model.base_classes:
+            parent = (
+                resolver.resolve(Path(model.file_path), base)
+                if resolver is not None
+                else _pick_base(by_name.get(base.split(".")[-1], []), model)
+            )
+            if parent is not None:
+                parents.append(parent)
+        return parents
+
     changed = True
     while changed:
         changed = False
-        for m in all_defs:
-            if m.name in is_model_name:
+        for model in candidates:
+            identity = model_identity(model)
+            if identity in is_model_ids:
                 continue
-            for target in resolved_bases[id(m)]:
-                if target in is_model_name:
-                    is_model_name.add(m.name)
-                    changed = True
-                    break
+            if any(model_identity(parent) in is_model_ids for parent in resolved_parents(model)):
+                is_model_ids.add(identity)
+                changed = True
 
     result: list[ParsedModel] = []
-    for m in all_defs:
-        if m.name not in is_model_name:
+    for model in all_defs:
+        if model_identity(model) not in is_model_ids:
             continue
-        abstract_val = m.meta.get("abstract", "").strip()
+        abstract_val = model.meta.get("abstract", "").strip()
         if abstract_val in ("True", "1", "true"):
             continue
-        result.append(m)
-    return result
+        result.append(model)
 
+    return result
 
 _FROM_IMPORT_RE = re.compile(
     r"^[ \t]*from[ \t]+(\.+[\w.]*|[\w.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n]*))",
